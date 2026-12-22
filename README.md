@@ -12,7 +12,8 @@ A team of eleven agents that plays Civilization VI (Gathering Storm) through **c
 | `agents/01–11_*.md` | One system prompt per agent. |
 | `war_state.example.json` | The shared state the orchestrator keeps between turns. It extends the state object from the earlier design chat (victory commitment, standing directives, decision log, watchlist). |
 | `orchestrator.py` | The turn loop in plain Python. Runs the agents, enforces the rules below in code, ends the turn. |
-| `test_orchestrator.py` | 13 offline tests with a fake game and a scripted model. |
+| `chronicle.py` | Turns the journal in `logs/` into a readable game history and a CSV of per-turn numbers. |
+| `test_orchestrator.py` | 27 offline tests with a fake game and a scripted model. |
 | `cadre.example.toml`, `requirements.txt` | Config template and the two dependencies (`mcp`, `openai`). |
 
 ## Quick start
@@ -23,7 +24,7 @@ A team of eleven agents that plays Civilization VI (Gathering Storm) through **c
 4. `python -m pytest -q`: the offline tests.
 5. With Civ VI running and the tuner on: `python orchestrator.py --config cadre.toml --turns 1`. Read `logs/turn_NNNN.jsonl`, then go up from there.
 
-**Raise your model server's context window to at least 16k tokens.** Local servers often default to a small window and silently cut off the start of the system prompt, which is where each agent's role lives. In Ollama that's the context-length setting (environment variable or `num_ctx` in a Modelfile; check your version's docs).
+**Raise your model server's context window to at least 16k tokens.** Local servers often default to a small window and silently cut off the start of the system prompt, which is where each agent's role lives. In Ollama that's the context-length setting (environment variable or `num_ctx` in a Modelfile; check your version's docs). Set `context_tokens` in `cadre.toml` to the same number: the orchestrator shortens older tool results so that each conversation stays inside it, and never cuts the role or the briefing.
 
 ## The cadre
 
@@ -94,7 +95,7 @@ The loop is deterministic Python, not an agent. It does the routing, keeps `war_
 
 Agents coordinate through `requests` in `war_state`. Each has an id (`r-<turn>-<nnn>`), `from`, `to`, `type`, `detail` and `status`. A request is shown to its recipient in the briefing, then marked `seen`; APPROVAL requests stay open until COMMAND rules on them.
 
-**Gated calls become requests automatically.** When an agent attempts a call that needs approval, the orchestrator doesn't send it. It stores the exact call in an APPROVAL request and tells the agent `BLOCKED`. When COMMAND answers `APPROVE`, the orchestrator executes the stored call itself. No agent ever has to repeat it.
+**Gated calls become requests automatically.** When an agent attempts a call that needs approval, the orchestrator doesn't send it. It stores the exact call in an APPROVAL request and tells the agent `BLOCKED`. When COMMAND answers `APPROVE`, the orchestrator executes the stored call itself. No agent ever has to repeat it. Accepting an incoming deal that takes one of our cities is gated the same way.
 
 | Type | Routed to | Handling |
 |---|---|---|
@@ -119,7 +120,7 @@ The 76 civ6-mcp tools sorted by owner and risk. **Gated** means COMMAND must app
 | **SUPPLY** | `get_city_production`, `get_empire_resources`, `get_district_advisor`, `get_purchasable_tiles`, `get_wonder_advisor` | `set_city_production`, `purchase_item`, `upgrade_unit`, `purchase_tile`, `set_city_focus` | — |
 | **WORKS** | `get_builder_tasks`, `get_settle_advisor`, `get_global_settle_advisor`, `get_trade_routes`, `get_trade_destinations`, `get_gp_advisor` | `unit_action` (civilians, Great People) | — |
 | **DOCTRINE** | `get_tech_civics`, `get_policies`, `get_dedications`, `get_great_people`, `get_pantheon_beliefs`, `get_religion_beliefs` | `set_research`, `set_policies`, `choose_dedication`, `recruit_great_person`, `patronize_great_person`, `reject_great_person`, `choose_pantheon`, `found_religion` | `change_government` outside a free turn |
-| **DIPLO** | `get_trade_options`, `get_city_states`, `get_world_congress` | `respond_to_diplomacy`, `respond_to_trade`, `propose_trade` (test), `send_diplomatic_action` (delegation, embassy, friendship, open borders), `send_envoy`, `queue_wc_votes` | `propose_trade` (send) giving cities, needed strategic resources, or >25% treasury |
+| **DIPLO** | `get_trade_options`, `get_city_states`, `get_world_congress` | `respond_to_diplomacy`, `respond_to_trade`, `propose_trade` (test), `send_diplomatic_action` (delegation, embassy, friendship, open borders), `send_envoy`, `queue_wc_votes` | `propose_trade` (send) giving needed strategic resources or >25% treasury (civ6-mcp can't offer a city; if your fork adds an `offer_…city…` argument it is gated too); `respond_to_trade` accepting a deal that takes a city |
 | **OCCUPY** | `get_governors` | `city_action` keep, `appoint_governor`, `assign_governor`, `promote_governor` | — |
 | **Nobody by default** | — | — | `run_lua` (the orchestrator's one fixed read-only query aside; any other snippet must be human-tested and COMMAND-approved) |
 
@@ -135,6 +136,8 @@ The 76 civ6-mcp tools sorted by owner and risk. **Gated** means COMMAND must app
   - OCCUPY, NAVY and AIR alone. Each only runs once it has something to do: a capture, a warship, an aircraft.
 
   A merged agent gets the member prompts concatenated, the union of their tools, and replies with one JSON object holding a report per post.
+
+  **Lean mode has no second check on diplomacy.** COMMAND and DIPLO are one agent, so the model that proposes a trade, an alliance, a war or giving up a city also approves it. This is accepted for the early stages, with `allow_war = false` (the default in `cadre.example.toml`), which blocks war and denouncements in every mode. Before Stage 3, either run `--full` or add code checks in front of COMMAND's own calls (gaps G6 to G9).
 
 ## Tooling gaps in civ6-mcp (as of the current repo)
 

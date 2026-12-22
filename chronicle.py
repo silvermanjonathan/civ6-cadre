@@ -31,13 +31,28 @@ def load(log_dir: Path) -> dict[int, list[dict]]:
                 except json.JSONDecodeError:
                     continue
                 turns.setdefault(e.get("turn", 0), []).append(e)
-    for evs in turns.values():
-        evs.sort(key=lambda e: (e.get("seq", 0), e.get("t", 0)))
-    return turns
+    return turns  # the journal is append-only, so file order is the order things happened
+
+
+def split_runs(events: list[dict]) -> list[list[dict]]:
+    """A turn replayed after a restart holds several runs; `seq` starts again at 1 in each."""
+    runs: list[list[dict]] = []
+    prev = None
+    for e in events:
+        seq = e.get("seq", 0)
+        if prev is None or seq < prev:
+            runs.append([])
+        runs[-1].append(e)
+        prev = seq
+    return runs
 
 
 def first(events: list[dict], name: str) -> dict | None:
     return next((e for e in events if e["event"] == name), None)
+
+
+def last(events: list[dict], name: str) -> dict | None:
+    return first(events[::-1], name)
 
 
 def num(pattern: str, text: str) -> float | None:
@@ -52,11 +67,13 @@ def short(x, n=160) -> str:
 
 
 def turn_metrics(turn: int, evs: list[dict]) -> dict:
-    start, end = first(evs, "turn_start"), first(evs, "turn_end")
+    runs = split_runs(evs)
+    start, end = last(evs, "turn_start"), last(runs[-1], "turn_end")
     ov = (start or {}).get("overview", "")
     calls = [e for e in evs if e["event"] == "call"]
     return {
         "turn": turn,
+        "runs": len(runs),
         "posture": (end or start or {}).get("posture", ""),
         "gold": num(r"Gold: (-?\d+)", ov),
         "gold_per_turn": num(r"Gold: -?\d+ \(([+-]\d+)/turn\)", ov),
@@ -69,7 +86,7 @@ def turn_metrics(turn: int, evs: list[dict]) -> dict:
         "gated": sum(e["event"] == "gated" for e in evs),
         "tooling": sum(e["event"] == "tooling" for e in evs),
         "advanced": (end or {}).get("advanced"),
-        "seconds": round(evs[-1]["t"] - evs[0]["t"]) if len(evs) > 1 else 0,
+        "seconds": round(sum(r[-1]["t"] - r[0]["t"] for r in runs)),
     }
 
 
@@ -85,7 +102,11 @@ def render_turn(turn: int, evs: list[dict], detail: bool) -> list[str]:
     bits.append(f"{m['actions']} actions, {m['seconds']}s")
     out.append(", ".join(bits) + ".")
 
-    end = first(evs, "turn_end")
+    if m["runs"] > 1:
+        out.append(f"- **Played {m['runs']} times** (restarted mid-turn): the lists below cover every run, "
+                   "so an action may appear twice.")
+
+    end = last(evs, "turn_end")
     for d in (end or {}).get("decisions", []):
         out.append(f"- **Decision ({d.get('agent')}):** {d.get('action')}"
                    + (f" — {d['reason']}" if d.get("reason") else ""))
@@ -105,7 +126,7 @@ def render_turn(turn: int, evs: list[dict], detail: bool) -> list[str]:
     for g in (e for e in evs if e["event"] == "gated"):
         out.append(f"- *Held for COMMAND:* {g['agent']} {g['tool']} {short(g['args'], 100)} ({g['request']})")
 
-    diary = (first(evs, "diary") or {}).get("diary")
+    diary = (last(evs, "diary") or {}).get("diary")
     if diary:
         for k in ("strategic", "tactical", "hypothesis"):
             v = diary.get(k, "")
@@ -116,8 +137,11 @@ def render_turn(turn: int, evs: list[dict], detail: bool) -> list[str]:
 
     if detail:
         out.append("\n<details><summary>Full log</summary>\n")
+        starts = {id(r[0]): n for n, r in enumerate(split_runs(evs), 1)} if m["runs"] > 1 else {}
         for e in evs:
             ev = e["event"]
+            if id(e) in starts:
+                out.append(f"\n**Run {starts[id(e)]}**\n")
             if ev == "llm_step":
                 if e.get("content"):
                     out.append(f"- `{e['agent']}` says: {short(e['content'], 300)}")

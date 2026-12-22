@@ -77,9 +77,10 @@ Any war declaration or denouncement · peace proposals and deals that trade away
 - Before razing, remember that captured wonders and captured population are how we win the late game.
 
 ## Output (JSON only)
+`null` and `[]` mean **no change**. Fill in only what you are changing. MOBILIZE and CAMPAIGN are refused without a `target_civ`. A directive list replaces that agent's old one; send `["NONE"]` to clear it.
 ```json
-{"agent":"COMMAND","turn":0,"posture":"MOBILIZE",
- "war_plan":{"target_order":[],"target_civ":"","target_player_id":0,"objective":"capital","capital_xy":[0,0],"staging_xy":[0,0],"gate":{"intel":false,"force":false,"siege":false,"home":false,"gold":false,"diplo":false,"war_type":""}},
+{"agent":"COMMAND","turn":0,"posture":null,
+ "war_plan":{"target_order":[],"target_civ":null,"target_player_id":null,"objective":null,"capital_xy":null,"staging_xy":null,"gate":{"intel":null,"force":null,"siege":null,"home":null,"gold":null,"diplo":null,"war_type":null}},
  "decisions":[{"request_id":"","verdict":"APPROVE|DENY|MODIFY","reason":""}],
  "directives":{"INTEL":[],"FIELD":[],"GUARD":[],"NAVY":[],"AIR":[],"SUPPLY":[],"WORKS":[],"DOCTRINE":[],"DIPLO":[],"OCCUPY":[]},
  "roster_changes":[{"unit_id":0,"to":"FIELD:army_1"}],

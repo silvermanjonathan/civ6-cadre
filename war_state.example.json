@@ -1,0 +1,252 @@
+{
+  "victory_condition": "domination",
+  "turn": 84,
+  "posture": "MOBILIZE",
+  "posture_since_turn": 79,
+  "war_plan": {
+    "target_order": [
+      "Sumeria",
+      "Sweden",
+      "Canada"
+    ],
+    "target_civ": "Sumeria",
+    "target_player_id": 2,
+    "objective": "capital",
+    "capital_xy": [
+      31,
+      18
+    ],
+    "staging_xy": [
+      27,
+      20
+    ],
+    "gate": {
+      "intel": true,
+      "force": false,
+      "siege": true,
+      "home": true,
+      "gold": true,
+      "diplo": true,
+      "war_type": "FORMAL"
+    },
+    "declared_on_turn": null
+  },
+  "standing_directives": {
+    "COMMAND": [],
+    "INTEL": [
+      "Keep a picket on the hill at (29,19) watching Ur's west approach."
+    ],
+    "FIELD": [
+      "army_1: stage at (27,20); attacks start the turn after declaration."
+    ],
+    "GUARD": [
+      "Capital garrison stays in Pella under all circumstances."
+    ],
+    "NAVY": [],
+    "AIR": [],
+    "SUPPLY": [
+      "Finish Classical template for army_1: 1 more Catapult, 1 Swordsman."
+    ],
+    "WORKS": [
+      "Improve iron at (25,22) before anything else."
+    ],
+    "DOCTRINE": [
+      "Engineering next; slot a Classical unit-production card."
+    ],
+    "DIPLO": [
+      "No friendship with Sumeria or Sweden."
+    ],
+    "OCCUPY": []
+  },
+  "unit_roster": {
+    "65536": {
+      "role": "GUARD",
+      "type": "UNIT_WARRIOR",
+      "note": "Pella garrison",
+      "xy": [
+        0,
+        0
+      ],
+      "hp": 100,
+      "needs_promotion": false
+    },
+    "131073": {
+      "role": "FIELD:army_1",
+      "type": "UNIT_ARCHER",
+      "xy": [
+        0,
+        0
+      ],
+      "hp": 100,
+      "needs_promotion": false
+    },
+    "196610": {
+      "role": "FIELD:army_1",
+      "type": "UNIT_CATAPULT",
+      "xy": [
+        0,
+        0
+      ],
+      "hp": 100,
+      "needs_promotion": false
+    },
+    "262147": {
+      "role": "INTEL",
+      "type": "UNIT_SCOUT",
+      "xy": [
+        0,
+        0
+      ],
+      "hp": 100,
+      "needs_promotion": false
+    },
+    "327684": {
+      "role": "WORKS",
+      "type": "UNIT_BUILDER",
+      "xy": [
+        0,
+        0
+      ],
+      "hp": 100,
+      "needs_promotion": false
+    }
+  },
+  "dossiers": {
+    "Sumeria": {
+      "player_id": 2,
+      "capital": "Ur",
+      "capital_xy": [
+        31,
+        18
+      ],
+      "holds_capital": true,
+      "walls": "ancient",
+      "wall_hp": 100,
+      "city_hp": 200,
+      "defense": 28,
+      "mil_ratio_us_over_them": 1.4,
+      "pacts": [],
+      "army_seen": [
+        {
+          "type": "UNIT_SUMERIAN_WAR_CART",
+          "xy": [
+            30,
+            20
+          ],
+          "turn": 83
+        }
+      ],
+      "siege_tiles": [
+        [
+          29,
+          18
+        ],
+        [
+          29,
+          19
+        ]
+      ],
+      "river_on_approach": false,
+      "coastal": false,
+      "path_turns_from_staging": 3,
+      "last_seen_turn": 83
+    }
+  },
+  "threat_board": [
+    {
+      "city": "Pella",
+      "level": "GREEN"
+    },
+    {
+      "city": "Methone",
+      "level": "YELLOW",
+      "hostiles": [
+        {
+          "type": "UNIT_BARBARIAN_SCOUT",
+          "xy": [
+            22,
+            25
+          ]
+        }
+      ]
+    }
+  ],
+  "watchlist": [
+    {
+      "type": "threat",
+      "note": "Sweden military 1.1x ours, Unfriendly since turn 70",
+      "since": 70
+    },
+    {
+      "type": "victory",
+      "note": "Canada ~40% toward culture",
+      "since": 80
+    }
+  ],
+  "requests": [
+    {
+      "id": "r-084-01",
+      "from": "DIPLO",
+      "to": "COMMAND",
+      "type": "APPROVAL",
+      "detail": "Accept Sumeria's 180 gold lump sum for 6 gpt x 30 turns (voids on war)",
+      "status": "open",
+      "turn": 84,
+      "proposed_call": {
+        "tool": "propose_trade",
+        "args": {
+          "other_player_id": 2,
+          "request_gold": 180,
+          "offer_gold_per_turn": 6,
+          "mode": "send"
+        }
+      }
+    }
+  ],
+  "decision_log": [
+    {
+      "turn": 79,
+      "agent": "COMMAND",
+      "action": "Target = Sumeria",
+      "reason": "3 turns from staging, ratio 1.4, ancient walls only, no pacts"
+    },
+    {
+      "turn": 80,
+      "agent": "COMMAND",
+      "action": "Denounced Sumeria",
+      "reason": "start formal-war clock"
+    }
+  ],
+  "lessons": [
+    "Turn 61: builder lost at (30,30); WORKS now checks radius 2 before every civilian move."
+  ],
+  "unit_classes": {},
+  "pending_roles": [
+    {
+      "type": "UNIT_CATAPULT",
+      "role": "FIELD:army_1",
+      "turn": 83
+    }
+  ],
+  "barbarians": [],
+  "request_seq": 1,
+  "treasury": {
+    "gold": 212,
+    "gold_per_turn": 9,
+    "reserve": 160
+  },
+  "protected_resources": [
+    "RESOURCE_IRON"
+  ],
+  "field_ready": {
+    "army_1": false
+  },
+  "last_reports": {},
+  "command_diary": {
+    "turn": 80,
+    "strategic": "Sumeria is the first target: close, weak walls, no pacts.",
+    "hypothesis": "Ur falls within 8 turns of declaring if the second Catapult arrives."
+  },
+  "last_capture_turn": null,
+  "turn_flags": {}
+}

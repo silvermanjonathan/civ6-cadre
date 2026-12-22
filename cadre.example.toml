@@ -1,0 +1,24 @@
+# Copy to cadre.toml and fill in the two REQUIRED values.
+
+[game]
+civ6_mcp_dir = "/Users/YOU/civ6-mcp"     # REQUIRED: your clone of lmwilki/civ6-mcp
+turns_to_play = 5                        # turns per run; --turns overrides
+
+[llm]
+# Any OpenAI-compatible server. Ollama: http://localhost:11434/v1  LM Studio: http://localhost:1234/v1
+base_url = "http://localhost:11434/v1"
+api_key = "ollama"                       # ignored by local servers, but must be non-empty
+model = ""                               # REQUIRED: a local model with native tool calling
+temperature = 0.2
+max_tokens = 1500
+
+[cadre]
+dir = "."                                # folder holding agents/ and field_manual.md
+state_path = "war_state.json"            # created on first run
+log_dir = "logs"                         # one JSONL file per turn
+lean_mode = true                         # merged roles; --full runs all eleven agents
+allow_war = true                         # false = denounce/declare blocked in code (Stage 1 testing)
+max_steps_per_agent = 12                 # tool-call rounds per agent per turn
+max_steps_blocker = 6                    # rounds when resolving an end-turn blocker
+tool_result_chars = 5000                 # truncate tool output fed back to the model
+tool_description_chars = 500             # truncate tool descriptions in the schema

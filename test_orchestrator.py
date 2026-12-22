@@ -508,3 +508,186 @@ def test_server_errors_are_seen_with_either_sdk():
             game = o.CivMCP("x")
             game.session = SimpleNamespace(call_tool=call_tool)
             assert asyncio.run(game.call("get_units", {})) == expected
+
+# --------------------------------------------------------------------------- end_turn results (exact civ6-mcp strings)
+
+WAR = ("WAR DECLARED by Sumeria (Gilgamesh)! Session dismissed.\nTurn did not advance — call end_turn again.\n"
+       "Reassess: check unit positions, city defenses, and military strength.")
+WAR_AND_PROPOSAL = ("WAR DECLARED by Sumeria! (auto-dismissed)\n"
+                    "Turn paused — AI diplomatic proposal from Sweden (Kristina) [active].\n"
+                    "Use respond_to_diplomacy to handle it, then end_turn again.")
+DEFEAT = ("GAME OVER — DEFEAT. Kristina of Sweden won a Culture victory. "
+          "The game has ended. No further actions are possible.")
+HANG = ("End turn requested, but the turn is still 10 and nothing is blocking it: AI turn processing appears stuck. "
+        "Nothing was restarted")
+END_TURN_RESULTS = {
+    "Turn 10 -> 11 | Score: 52\n\n== Events ==\n  -- Pella grew": "advanced",
+    "Turn None -> 11": "advanced",
+    "Turn 10 -> 10": "unknown",
+    WAR: "war",
+    WAR_AND_PROPOSAL: "blocked",
+    "Turn paused — incoming trade deal:\n1 pending trade deal(s):": "blocked",
+    "World Congress fires this turn (2 resolution(s), 80 favor). Use get_world_congress()": "blocked",
+    "End turn blocked (turn 10): Open diplomacy session with: Sweden; Blocker: Production (Pella)": "blocked",
+    BLOCKED: "blocked",
+    DEFEAT: "game_over",
+    "Turn 10 -> 11\nGAME OVER — VICTORY! You won a Conquest victory! The game has ended.": "game_over",
+    "RUN ABORTED — save scumming threshold exceeded. ": "run_aborted",
+    "CRITICAL: Turn regressed from 10 to 4. You may have loaded the wrong save file.": "turn_regressed",
+    HANG: "unknown",
+    "End turn requested (turn is still 10). Check get_pending_diplomacy or dismiss_popup.": "unknown",
+    "ERROR: connection lost": "unknown",
+    "Cannot connect to Civ 6 at 127.0.0.1:4318. Is the game running with EnableTuner=1?": "unknown",
+}
+
+
+def test_every_end_turn_result_is_classified():
+    for text, kind in END_TURN_RESULTS.items():
+        assert o.classify_end_turn(text, 10) == kind, text
+
+
+def test_end_turn_blocker_routes():
+    def handlers(text):
+        return [h for h, _ in o.parse_blockers(text)]
+    assert handlers("End turn blocked (turn 10): Open diplomacy session with: Sweden; Blocker: Production (Pella)") \
+        == ["DIPLO", "SUPPLY"]
+    assert o.parse_blockers(WAR_AND_PROPOSAL)[0][1].startswith("Turn paused")
+    # G19: the server keeps these cities itself; OCCUPY is not called for them.
+    for name in ("Consider Raze City", "Consider Disloyal City"):
+        assert handlers(f"Cannot end turn — resolve these blockers:\n  - {name}  ->  x") == ["UNKNOWN"]
+
+
+def play(tmp_path, results, turns_seen=(), lean=True):
+    """Play one turn against scripted end_turn results. turns_seen: later overview turn numbers."""
+    orch, game, llm = make(tmp_path, lean)
+    good, results, seen = game.call, list(results), list(turns_seen)
+    overviews = []
+
+    async def call(name, args):
+        if name == "end_turn":
+            game.calls.append((name, args))
+            r = results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        if name == "get_game_overview":
+            overviews.append(1)
+            if len(overviews) > 1 and seen:
+                return OVERVIEW.replace("Turn 10", f"Turn {seen.pop(0)}")
+        return await good(name, args)
+    game.call = call
+    ok = asyncio.run(orch.play_turn())
+    return ok, orch, game, llm, results
+
+
+def test_results_that_do_not_advance_stop_the_run(tmp_path):
+    for i, (result, reason) in enumerate([(DEFEAT, "game_over"), (HANG, "turn_did_not_advance"),
+                                          ("RUN ABORTED — save scumming threshold exceeded. ", "run_aborted"),
+                                          (ConnectionError("pipe closed"), "turn_did_not_advance")]):
+        ok, orch, game, _, _ = play(tmp_path / str(i), [result, "Turn 10 -> 11"])
+        assert not ok and orch.halt == reason, result
+        assert [n for n, _ in game.calls].count("end_turn") == 1
+
+
+def test_war_declared_on_us_retries_end_turn_and_wakes_command(tmp_path):
+    ok, orch, _, llm, left = play(tmp_path, [WAR, "Turn 10 -> 11"])
+    assert ok and not left
+    assert not any(blocker for _, blocker in llm.seen)  # nobody replays the turn
+    saved = o.load_state(orch.cfg.state_path)
+    assert saved["war_alerts"] == ["Sumeria"]
+    orch.state["turn_flags"] = {}
+    asyncio.run(orch.observe_wars())
+    assert orch.should_run("COMMAND") == ["COMMAND"]
+    assert orch.state["watchlist"][-1]["note"] == "Sumeria declared war on us"
+    assert orch.state["war_alerts"] == []
+
+
+def test_turn_that_finished_late_is_not_ended_twice(tmp_path):
+    ok, _, game, _, left = play(tmp_path, [WAR, "Turn 11 -> 12"], turns_seen=[11])
+    assert ok and left == ["Turn 11 -> 12"]
+
+
+def test_proposal_during_the_ai_turn_goes_to_diplo(tmp_path):
+    ok, orch, _, llm, _ = play(tmp_path, [WAR_AND_PROPOSAL, "Turn 10 -> 11"], lean=False)
+    assert ok and ("DIPLO", True) in llm.seen and orch.state["war_alerts"] == ["Sumeria"]
+
+
+def test_endless_blockers_stop_after_five_tries(tmp_path):
+    ok, orch, game, _, _ = play(tmp_path, [BLOCKED] * 9)
+    assert not ok and orch.halt == "turn_did_not_advance"
+    assert [n for n, _ in game.calls].count("end_turn") == 5
+
+
+def test_wars_are_noticed_from_the_diplomacy_list(tmp_path):
+    peace = ("2 civilizations:\n  Sumeria (Gilgamesh) — NEUTRAL (+0) [player 2]\n    Military: 90\n"
+             "  Sweden (Kristina) — WAR (-20) **AT WAR** [player 3]")
+    war = peace.replace("NEUTRAL (+0)", "WAR (-30) **AT WAR**")
+    assert o.parse_wars(peace) == {3: "Sweden"} and o.parse_wars(war) == {2: "Sumeria", 3: "Sweden"}
+    assert o.parse_wars("Error: timeout") is None and o.parse_wars("No known civilizations.") == {}
+
+    def look(orch, game, text):
+        async def call(name, args):
+            return text
+        game.call = call
+        orch.state["turn_flags"] = {}
+        asyncio.run(orch.observe_wars())
+        return bool(orch.state["turn_flags"].get("command_trigger"))
+    orch, game, _ = make(tmp_path, lean=True)
+    assert [look(orch, game, t) for t in (peace, peace, "Error: timeout", war, war)] == [False, False, False, True, False]
+    # A war we declared ourselves is not reported back as an attack.
+    orch, game, _ = make(tmp_path, lean=True)
+    look(orch, game, peace)
+    orch.after_call("COMMAND", "send_diplomatic_action", {"other_player_id": 2, "action": "DECLARE_FORMAL_WAR"}, "OK")
+    assert not look(orch, game, war)
+
+# --------------------------------------------------------------------------- G13, G15 and the war switch
+
+
+def test_misspelled_role_tags_fall_back_to_the_default(tmp_path):
+    orch, _, _ = make(tmp_path, lean=False)
+    items = [{"item": "UNIT_ARCHER", "role": r} for r in ("FEILD:army_1", "FIELD", "guard", "GUARD", "FIELD:army_2")]
+    asyncio.run(orch.process_one("SUPPLY", "SUPPLY", {"production_set": items}))
+    assert [p["role"] for p in orch.state["pending_roles"]] == ["GUARD", "FIELD:army_2"]
+    assert len(orch.state["turn_flags"]["tooling"]) == 3
+
+
+def approve(orch, tool, args):
+    rid = orch.add_request("DIPLO", {"type": "APPROVAL"}, proposed_call={"tool": tool, "args": args})
+    asyncio.run(orch.apply_decision({"request_id": rid, "verdict": "APPROVE"}))
+    return next(r for r in orch.state["requests"] if r["id"] == rid)
+
+
+def test_approved_call_that_fails_does_not_end_the_run(tmp_path):
+    orch, game, _ = make(tmp_path, lean=False)
+
+    async def raises(name, args):
+        raise ConnectionError("pipe closed")
+    game.call = raises
+    assert approve(orch, "form_alliance", {"other_player_id": 3})["status"] == "failed"
+
+    async def error(name, args):
+        return "Error: not eligible"
+    game.call = error
+    assert approve(orch, "form_alliance", {"other_player_id": 3})["status"] == "failed"
+    assert len(orch.state["turn_flags"]["tooling"]) == 2
+
+
+def test_war_switch_covers_approvals_and_joint_wars(tmp_path):
+    orch, game, _ = make(tmp_path, lean=False)
+    orch.state["turn_flags"]["allow_war"] = False
+    war = {"other_player_id": 2, "action": "DECLARE_SURPRISE_WAR"}
+    assert approve(orch, "send_diplomatic_action", war)["status"] == "denied"
+    assert game.calls == []
+    s = _state()
+    s["turn_flags"] = {"allow_war": False, "joint_wars_offered_by": [2]}
+    for lean, key in ((True, "COMMAND"), (False, "DIPLO")):
+        assert check(key, "propose_trade", {"joint_war_target": 3}, lean, s) == "deny"
+        assert check(key, "respond_to_trade", {"other_player_id": 2, "accept": True}, lean, s) == "deny"
+        assert check(key, "respond_to_trade", {"other_player_id": 2, "accept": False}, lean, s) == "allow"
+    s["turn_flags"]["allow_war"] = True
+    assert check("DIPLO", "respond_to_trade", {"other_player_id": 2, "accept": True}, state=s) == "gate"
+
+
+def test_joint_wars_offered_by():
+    assert o.joint_wars_offered_by(DEAL) == []
+    assert o.joint_wars_offered_by(DEAL.replace("  They offer:\n    + City", "  Mutual:\n    = Joint War")) == [3]

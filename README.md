@@ -13,7 +13,7 @@ A team of eleven agents that plays Civilization VI (Gathering Storm) through **c
 | `war_state.example.json` | The shared state the orchestrator keeps between turns. It extends the state object from the earlier design chat (victory commitment, standing directives, decision log, watchlist). |
 | `orchestrator.py` | The turn loop in plain Python. Runs the agents, enforces the rules below in code, ends the turn. |
 | `chronicle.py` | Turns the journal in `logs/` into a readable game history and a CSV of per-turn numbers. |
-| `test_orchestrator.py` | 27 offline tests with a fake game and a scripted model. |
+| `test_orchestrator.py` | 39 offline tests with a fake game and a scripted model. |
 | `cadre.example.toml`, `requirements.txt` | Config template and the two dependencies (`mcp`, `openai`). |
 
 ## Quick start
@@ -59,7 +59,7 @@ The loop is deterministic Python, not an agent. It does the routing, keeps `war_
 8. **COMMAND again (late)** if something arose after its first run: a RED city, a capture, or an approval request filed this turn. At most two COMMAND runs per turn.
 9. **DOCTRINE** if due; its blockers are handled at end of turn.
 10. **SUPPLY**, then **WORKS**.
-11. `end_turn` with the assembled diary. If it returns a blocker, route it (table below) and call again, up to 5 times. If a blocker can't be routed, stop and leave it for a human.
+11. `end_turn` with the assembled diary. If it returns a blocker, route it (table below) and call again, up to 5 times. If a blocker can't be routed, stop and leave it for a human. The turn counts as finished only when the game's turn number goes up. If a rival declares war while the turn is ending, call `end_turn` again and run COMMAND first next turn. Stop the run on game over.
 12. Save `war_state.json` (atomic write). Requests expire after 5 turns.
 
 **Unit roles on first sight.** The orchestrator classifies unit types once per game with a single fixed, read-only `run_lua` query in the `gamecore` context (unit domain and class from the rules database), falling back to name matching if that fails. This is the only Lua it runs, and agents can't call `run_lua` at all. Units SUPPLY built with a role tag get that role when they appear.
@@ -75,7 +75,7 @@ The loop is deterministic Python, not an agent. It does the routing, keeps `war_
 | Stacked units | GUARD |
 | Governor appointment or idle governor | OCCUPY |
 | Envoys, World Congress session, pending diplomacy or trade | DIPLO |
-| City capture or disloyal city | OCCUPY |
+| City capture or disloyal city | nobody: the server keeps the city by itself. To raze or free one, OCCUPY must file it and COMMAND approve it before `end_turn` |
 | World Congress results, spy escape | automatic (no agent) |
 
 **Diary for `end_turn`** (all five fields required):

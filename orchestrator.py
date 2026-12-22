@@ -100,7 +100,6 @@ BLOCKER_ROUTES = {
     "consider government change": "DOCTRINE", "governor appointment": "OCCUPY",
     "governor idle": "OCCUPY", "give influence token": "DIPLO", "world congress session": "DIPLO",
     "world congress look": "AUTO", "world congress special session": "AUTO",
-    "consider raze city": "OCCUPY", "consider disloyal city": "OCCUPY",
     "units": "SKIP_UNITS", "stacked units": "GUARD", "unit promotion": "PROMOTION",
     "spy choose escape route": "AUTO",
 }
@@ -284,14 +283,54 @@ def parse_blockers(text: str) -> list[tuple[str, str]]:
     """Return [(handler, blocker_line)] for an end_turn result that did not advance."""
     routes = []
     low = text.lower()
-    if "diplomacy encounter pending" in low or "trade deal pending" in low:
-        routes.append(("DIPLO", text.strip().splitlines()[0]))
+    if any(s in low for s in ("diplomacy encounter pending", "trade deal pending", "turn paused —",
+                              "world congress fires this turn")):
+        line = next((ln for ln in text.splitlines() if ln.startswith("Turn paused")), text.strip().splitlines()[0])
+        routes.append(("DIPLO", line))
+    m = re.match(r"End turn blocked \(turn \S+\): (.*)", text)
+    for part in m.group(1).split("; ") if m else []:
+        if part.startswith("Open diplomacy session"):
+            routes.append(("DIPLO", part))
+        elif part.startswith("Blocker: "):
+            display = part.removeprefix("Blocker: ").split(" (")[0].strip().lower()
+            routes.append((BLOCKER_ROUTES.get(display, "UNKNOWN"), part))
     for line in text.splitlines():
         if not line.startswith("  - "):
             continue
         display = re.split(r" \(|  ->", line[4:], maxsplit=1)[0].strip().lower()
         routes.append((BLOCKER_ROUTES.get(display, "UNKNOWN"), line.strip()))
     return routes
+
+
+def classify_end_turn(result: str, turn: int) -> str:
+    """What an end_turn result means: advanced | war | blocked | unknown, or a reason to stop the run:
+    game_over | run_aborted | turn_regressed. Only a higher turn number counts as an advance."""
+    if "GAME OVER" in result:
+        return "game_over"
+    if "RUN ABORTED" in result:
+        return "run_aborted"
+    if result.startswith("CRITICAL: Turn regressed"):
+        return "turn_regressed"
+    m = re.match(r"Turn \w+ -> (\d+)", result)
+    if m and int(m.group(1)) > turn:
+        return "advanced"
+    if parse_blockers(result):
+        return "blocked"
+    return "war" if "WAR DECLARED by" in result else "unknown"
+
+
+def war_declarers(result: str) -> list[str]:
+    """Civ names from "WAR DECLARED by Sumeria (Gilgamesh), Sweden (Kristina)! ..."."""
+    m = re.search(r"WAR DECLARED by (.+?)!", result)
+    return [re.sub(r" \(.*", "", name).strip() for name in re.split(r", (?![^(]*\))", m.group(1))] if m else []
+
+
+def parse_wars(diplomacy: str) -> dict[int, str] | None:
+    """{player_id: civ} for every civ at war with us, or None if this is not a get_diplomacy listing."""
+    if not re.match(r"\d+ civilizations:|No known civilizations", diplomacy):
+        return None
+    found = re.findall(r"^  (.+?) \(.*\*\*AT WAR\*\*.*\[player (\d+)\]", diplomacy, re.M)
+    return {int(pid): civ for civ, pid in found}
 
 
 def extract_json(text: str | None) -> dict | None:
@@ -339,8 +378,24 @@ def default_role(unit_type: str, classes: dict[str, list[str]]) -> str:
     return "GUARD"
 
 
+def valid_role(role: Any) -> bool:
+    """A role a unit can hold: one agent's name, or FIELD:<army>."""
+    return isinstance(role, str) and ((role in ROLE_UNIT_ACTIONS and role != "FIELD")
+                                      or bool(re.fullmatch(r"FIELD:\w+", role)))
+
+
 def cities_wanted_by(pending_trades: str) -> list[int]:
-    """Player ids whose pending deal would take a city from us, from get_pending_trades text."""
+    """Player ids whose pending deal would take a city from us."""
+    return deals_with(pending_trades, "City", ("Mutual:", "They want:"))
+
+
+def joint_wars_offered_by(pending_trades: str) -> list[int]:
+    """Player ids whose pending deal would put us in a joint war."""
+    return deals_with(pending_trades, "Joint War", ("Mutual:", "They want:", "They offer:"))
+
+
+def deals_with(pending_trades: str, item: str, sides: tuple) -> list[int]:
+    """Player ids whose deal in get_pending_trades text lists `item` under one of `sides`."""
     out, player, side = [], None, None
     for line in pending_trades.splitlines():
         m = re.match(r"^  From: .*\[player (\d+)\]\s*$", line)
@@ -348,7 +403,7 @@ def cities_wanted_by(pending_trades: str) -> list[int]:
             player, side = int(m.group(1)), None
         elif re.match(r"^  (Mutual|They offer|They want):\s*$", line):
             side = line.strip()
-        elif player is not None and side in ("Mutual:", "They want:") and re.match(r"^    [=-] City\b", line):
+        elif player is not None and side in sides and re.match(rf"^    [=+-] {item}\b", line):
             if player not in out:
                 out.append(player)
     return out
@@ -441,6 +496,32 @@ def role_owned(role: str, roles: set[str]) -> bool:
     return role in roles or ("FIELD:*" in roles and role.startswith("FIELD:"))
 
 
+def joint_war_target(args: dict) -> int:
+    try:
+        return int(args.get("joint_war_target") or 0)
+    except (TypeError, ValueError):
+        return 1  # unreadable: treat it as a joint war
+
+
+def deal_partner_in(flag: str, args: dict, state: dict) -> bool:
+    return str(args.get("other_player_id")) in map(str, state.get("turn_flags", {}).get(flag, []))
+
+
+def breaks_war_switch(tool: str, args: dict, state: dict) -> bool:
+    """True if this call would start or prepare a war while allow_war = false. Holds for every agent."""
+    if state.get("turn_flags", {}).get("allow_war") is not False:
+        return False
+    if tool == "send_diplomatic_action":
+        return str(args.get("action", "")).upper() in WAR_ACTIONS
+    if tool == "propose_trade":
+        return str(args.get("mode", "send")).lower() == "send" and joint_war_target(args) > 0
+    return tool == "respond_to_trade" and is_true(args.get("accept")) \
+        and deal_partner_in("joint_wars_offered_by", args, state)
+
+
+WAR_SWITCHED_OFF = "war actions are switched off in this run's config (allow_war = false)."
+
+
 def check_call(key: str, members: list[str], allowed: set[str], tool: str, args: dict,
                state: dict) -> tuple[str, str]:
     """Return ("allow" | "gate" | "deny", reason)."""
@@ -448,6 +529,8 @@ def check_call(key: str, members: list[str], allowed: set[str], tool: str, args:
         return "deny", f"{tool} is reserved for the orchestrator."
     if tool not in allowed:
         return "deny", f"{tool} is not one of your tools."
+    if breaks_war_switch(tool, args, state):
+        return "deny", WAR_SWITCHED_OFF
     if tool in ("unit_action", "promote_unit"):
         uid = str(args.get("unit_id", ""))
         entry = state["unit_roster"].get(uid)
@@ -465,8 +548,6 @@ def check_call(key: str, members: list[str], allowed: set[str], tool: str, args:
         return "allow", ""
     if tool == "send_diplomatic_action":
         action = str(args.get("action", "")).upper()
-        if action in WAR_ACTIONS and state.get("turn_flags", {}).get("allow_war") is False:
-            return "deny", "war actions are switched off in this run's config (allow_war = false)."
         if action in WAR_ACTIONS:
             return ("allow", "") if "COMMAND" in members else (
                 "gate", "war declarations and denouncements are COMMAND's decision.")
@@ -485,11 +566,7 @@ def check_call(key: str, members: list[str], allowed: set[str], tool: str, args:
         if str(args.get("mode", "send")).lower() != "send" or "COMMAND" in members:
             return "allow", ""
         reasons = []
-        try:
-            joint = int(args.get("joint_war_target") or 0)
-        except (TypeError, ValueError):
-            joint = 1
-        if joint > 0:
+        if joint_war_target(args) > 0:
             reasons.append("a joint war is a war declaration")
         gold = state.get("treasury", {}).get("gold")
         cost = float(args.get("offer_gold") or 0) + 30 * float(args.get("offer_gold_per_turn") or 0)
@@ -503,8 +580,11 @@ def check_call(key: str, members: list[str], allowed: set[str], tool: str, args:
             reasons.append("it gives away a city")
         return ("gate", "; ".join(reasons)) if reasons else ("allow", "")
     if tool == "respond_to_trade" and is_true(args.get("accept")) and "COMMAND" not in members:
-        if str(args.get("other_player_id")) in map(str, state.get("turn_flags", {}).get("cities_wanted_by", [])):
-            return "gate", ("this deal gives away a city. Do not accept it again; if COMMAND has not "
+        reasons = [text for flag, text in (("cities_wanted_by", "gives away a city"),
+                                           ("joint_wars_offered_by", "is a joint war"))
+                   if deal_partner_in(flag, args, state)]
+        if reasons:
+            return "gate", (f"this deal {' and '.join(reasons)}. Do not accept it again; if COMMAND has not "
                             "approved it by the end of the turn, reject it.")
         return "allow", ""
     if tool == "change_government" and "COMMAND" not in members \
@@ -525,6 +605,7 @@ def default_state() -> dict:
         "requests": [], "request_seq": 0, "decision_log": [], "lessons": [], "treasury": {},
         "protected_resources": [], "field_ready": {}, "last_reports": {}, "command_diary": {},
         "last_capture_turn": None, "turn_flags": {},
+        "at_war": None, "war_alerts": [],  # player ids at war with us; civs that attacked since COMMAND last knew
     }
 
 
@@ -648,6 +729,7 @@ class Orchestrator:
         self.log_path = Path(cfg.log_dir) / cfg.game_id if cfg.game_id else Path(cfg.log_dir)
         self.log_path.mkdir(parents=True, exist_ok=True)
         self._seq = 0
+        self.halt = ""  # why the last turn stopped the run
         self._system_cache: dict[str, str] = {}
 
     # ---- logging -------------------------------------------------------------------
@@ -858,6 +940,7 @@ class Orchestrator:
                 self.tooling(f"{key} respond_to_trade: could not read the deal: {pending[:200]}")
                 return "DENIED: the pending deal could not be read, so it was not accepted."
             self.state["turn_flags"]["cities_wanted_by"] = cities_wanted_by(pending)
+            self.state["turn_flags"]["joint_wars_offered_by"] = joint_wars_offered_by(pending)
         verdict, reason = check_call(key, members, allowed, tool, args, self.state)
         if verdict == "deny":
             self.log("denied", agent=key, tool=tool, args=args, reason=reason)
@@ -882,6 +965,8 @@ class Orchestrator:
         if tool == "send_diplomatic_action" and ok and str(args.get("action", "")).upper() in WAR_ACTIONS - {"DENOUNCE"}:
             self.state["war_plan"]["declared_on_turn"] = self.state["turn"]
             self.state["war_plan"]["at_war_with"] = args.get("other_player_id")
+            if str(args.get("other_player_id")).isdigit() and self.state["at_war"] is not None:
+                self.state["at_war"].append(int(args["other_player_id"]))
             self.state["decision_log"].append({"turn": self.state["turn"], "agent": key,
                                                "action": f"declared {args.get('action')} on player {args.get('other_player_id')}"})
         if tool == "change_government" and ok:
@@ -1003,6 +1088,10 @@ class Orchestrator:
                     s["treasury"][k] = r[k]
             for item in (r.get("production_set") or []) + (r.get("purchases") or []):
                 if isinstance(item, dict) and str(item.get("item", "")).startswith("UNIT_") and item.get("role"):
+                    if not valid_role(item["role"]):
+                        self.tooling(f"SUPPLY tagged {item['item']} with unknown role {str(item['role'])[:40]!r}; "
+                                     "it will get the default role")
+                        continue
                     s["pending_roles"].append({"type": item["item"], "role": item["role"], "turn": s["turn"]})
             gaps = [g.get("resource") for g in r.get("resource_gaps") or [] if isinstance(g, dict)]
             s["protected_resources"] = [g.upper() if g.upper().startswith("RESOURCE_") else "RESOURCE_" + g.upper()
@@ -1045,12 +1134,29 @@ class Orchestrator:
         for c in r.get("roster_changes") or []:
             uid = str(c.get("unit_id")) if isinstance(c, dict) else None
             role = str(c.get("to", "")) if isinstance(c, dict) else ""
-            if uid in s["unit_roster"] and ((role in ROLE_UNIT_ACTIONS and role != "FIELD") or re.fullmatch(r"FIELD:\w+", role)):
+            if uid in s["unit_roster"] and valid_role(role):
                 s["unit_roster"][uid]["role"] = role
         diary = r.get("diary") or {}
         if isinstance(diary, dict) and (diary.get("strategic") or diary.get("hypothesis")):
             s["command_diary"] = {"turn": s["turn"], "strategic": diary.get("strategic", ""),
                                   "hypothesis": diary.get("hypothesis", "")}
+
+    async def execute_approved(self, call: dict) -> tuple[str, str]:
+        """Send a call COMMAND approved. Never retried: after an error the game may still have acted on it."""
+        tool, args = call["tool"], call["args"]
+        if breaks_war_switch(tool, args, self.state):
+            self.log("denied", agent="COMMAND(approved)", tool=tool, args=args, reason=WAR_SWITCHED_OFF)
+            return "denied", WAR_SWITCHED_OFF
+        try:
+            result = await self.game.call(tool, args)
+        except Exception as e:  # noqa: BLE001
+            self.tooling(f"approved {tool} raised {e}; it may or may not have happened")
+            return "failed", f"ERROR: {e}"[:200]
+        self.after_call("COMMAND(approved)", tool, args, result)
+        if result.startswith(("ERROR", "Error", "ERR")):
+            self.tooling(f"approved {tool} failed: {result[:200]}")
+            return "failed", result[:200]
+        return "executed", result[:200]
 
     async def apply_decision(self, d: dict):
         req = next((q for q in self.state["requests"] if q["id"] == d.get("request_id")), None)
@@ -1059,10 +1165,7 @@ class Orchestrator:
         verdict = str(d.get("verdict", "")).upper()
         req["verdict_reason"] = str(d.get("reason", ""))[:200]
         if verdict == "APPROVE" and req.get("proposed_call"):
-            call = req["proposed_call"]
-            result = await self.game.call(call["tool"], call["args"])
-            self.after_call("COMMAND(approved)", call["tool"], call["args"], result)
-            req["status"], req["result"] = "executed", result[:200]
+            req["status"], req["result"] = await self.execute_approved(req["proposed_call"])
         elif verdict == "APPROVE":
             req["status"] = "approved"
         else:
@@ -1095,18 +1198,63 @@ class Orchestrator:
     async def end_turn(self) -> bool:
         diary = self.assemble_diary()
         self.log("diary", diary=diary)
-        for _ in range(5):
-            result = await self.game.call("end_turn", diary)
-            self.log("end_turn", result=result[:1500])
-            if not result.lower().startswith("cannot end turn"):
+        blocked = 0
+        for _ in range(12):  # 5 blocked results at most; the rest is room for war declarations
+            try:
+                result = await self.game.call("end_turn", diary)
+            except Exception as e:  # noqa: BLE001
+                result = f"ERROR: {e}"
+            kind = classify_end_turn(result, self.state["turn"])
+            self.log("end_turn", result=result[:1500], outcome=kind)
+            self.state["war_alerts"] += war_declarers(result)
+            if kind in ("game_over", "run_aborted", "turn_regressed"):
+                return self.stop(kind, result)
+            if kind == "advanced" or await self.turn_passed():
                 return True
+            if kind == "war":
+                continue  # the server closed the declaration and asks for end_turn again
             routes = parse_blockers(result)
-            if not routes or all(h == "UNKNOWN" for h, _ in routes):
-                self.tooling(f"unroutable end_turn blocker: {result[:300]}")
-                return False
+            if all(h == "UNKNOWN" for h, _ in routes):
+                return self.stop("turn_did_not_advance", result)
+            blocked += 1
+            if blocked == 5:
+                break
             for handler, line in routes:
                 await self.handle_blocker(handler, line)
+            if await self.turn_passed():  # answering a proposal can let the turn finish by itself
+                return True
+        return self.stop("turn_did_not_advance", "still blocked after repeated end_turn calls")
+
+    def stop(self, reason: str, detail: str) -> bool:
+        self.halt = reason
+        self.tooling(f"{reason}: {detail[:300]}")
         return False
+
+    async def turn_passed(self) -> bool:
+        """Ask the game for the turn number. Calling end_turn when it has moved on would skip a turn."""
+        try:
+            now = parse_turn(await self.game.call("get_game_overview", {}))
+        except Exception:  # noqa: BLE001
+            return False
+        return now is not None and now > self.state["turn"]
+
+    async def observe_wars(self):
+        """Tell COMMAND about civs that declared war on us since last turn."""
+        s = self.state
+        try:
+            wars = parse_wars(await self.game.call("get_diplomacy", {}))
+        except Exception as e:  # noqa: BLE001
+            self.tooling(f"could not check for wars: {e}")
+            wars = None
+        if wars is not None:
+            if s["at_war"] is not None:  # the first look is the baseline
+                s["war_alerts"] += [civ for pid, civ in wars.items() if pid not in s["at_war"]]
+            s["at_war"] = list(wars)
+        for civ in dict.fromkeys(s["war_alerts"]):
+            s["watchlist"].append({"type": "war", "note": f"{civ} declared war on us", "since": s["turn"]})
+            s["turn_flags"]["command_trigger"] = True
+            self.log("war_declared_on_us", civ=civ)
+        s["war_alerts"] = []
 
     async def handle_blocker(self, handler: str, line: str):
         tf = self.state["turn_flags"]
@@ -1163,6 +1311,7 @@ class Orchestrator:
     # ---- turn ----------------------------------------------------------------------
     async def play_turn(self) -> bool:
         s = self.state
+        self.halt = ""
         overview = await self.game.call("get_game_overview", {})
         turn = parse_turn(overview)
         if turn is None:
@@ -1177,6 +1326,7 @@ class Orchestrator:
         self.log("turn_start", overview=overview, posture=s["posture"])
         await self.snapshot()
         self.expire_requests()
+        await self.observe_wars()
         await self.refresh_roster()
         pend = (await self.game.call("get_pending_diplomacy", {})) + (await self.game.call("get_pending_trades", {}))
         s["turn_flags"]["diplo_pending"] = "No pending diplomacy" not in pend or "No pending trade" not in pend
@@ -1227,9 +1377,9 @@ async def main_async(cfg: Config, turns: int):
         try:
             for _ in range(turns):
                 if not await orch.play_turn():
-                    print("Turn did not advance; see logs. Stopping for a human.", file=sys.stderr)
-                    await orch.close_run("turn_did_not_advance")
-                    return 1
+                    print(f"Stopping for a human: {orch.halt}. See logs.", file=sys.stderr)
+                    await orch.close_run(orch.halt)
+                    return 0 if orch.halt == "game_over" else 1
                 print(f"turn {state['turn']} done — posture {state['posture']}")
         except Exception as e:
             orch.log("run_end", reason="exception", error=repr(e))

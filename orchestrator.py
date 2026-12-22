@@ -32,6 +32,7 @@ from typing import Any, Protocol
 AGENTS = ["COMMAND", "INTEL", "FIELD", "GUARD", "NAVY", "AIR",
           "SUPPLY", "WORKS", "DOCTRINE", "DIPLO", "OCCUPY"]
 POSTURES = {"BUILD", "MOBILIZE", "CAMPAIGN", "CONSOLIDATE", "DEFEND"}
+WAR_POSTURES = {"MOBILIZE", "CAMPAIGN"}  # need a target
 
 # Lean mode: merged roles for the early game (see README).
 LEAN_GROUPS = {
@@ -140,6 +141,7 @@ class Config:
     allow_war: bool = True
     max_steps_per_agent: int = 12
     max_steps_blocker: int = 6
+    context_tokens: int = 16384    # the model server's context window; conversations are trimmed to fit it
     tool_result_chars: int = 5000
     tool_description_chars: int = 500
 
@@ -153,7 +155,7 @@ class Config:
         if "dir" in c:
             flat["cadre_dir"] = c["dir"]
         for k in ("state_path", "log_dir", "game_id", "snapshot_every", "log_briefings", "lean_mode", "allow_war", "max_steps_per_agent", "max_steps_blocker",
-                  "tool_result_chars", "tool_description_chars"):
+                  "context_tokens", "tool_result_chars", "tool_description_chars"):
             if k in c:
                 flat[k] = c[k]
         if "snapshot_tools" in c:
@@ -337,11 +339,90 @@ def default_role(unit_type: str, classes: dict[str, list[str]]) -> str:
     return "GUARD"
 
 
+def cities_wanted_by(pending_trades: str) -> list[int]:
+    """Player ids whose pending deal would take a city from us, from get_pending_trades text."""
+    out, player, side = [], None, None
+    for line in pending_trades.splitlines():
+        m = re.match(r"^  From: .*\[player (\d+)\]\s*$", line)
+        if m:
+            player, side = int(m.group(1)), None
+        elif re.match(r"^  (Mutual|They offer|They want):\s*$", line):
+            side = line.strip()
+        elif player is not None and side in ("Mutual:", "They want:") and re.match(r"^    [=-] City\b", line):
+            if player not in out:
+                out.append(player)
+    return out
+
+
+def is_true(value: Any) -> bool:
+    """Read a flag the way the server will: local models often send "true" as a string."""
+    return value.strip().lower() in ("true", "1", "yes", "y", "on", "t") if isinstance(value, str) else bool(value)
+
+
 def normalize_agent(value: Any) -> str | None:
     for token in re.split(r"[^A-Z]+", str(value).upper()):
         if token in AGENTS:
             return token
     return None
+
+# --------------------------------------------------------------------------- context budget
+
+SHORTENED = "\n[shortened to fit the context window; call the tool again if you need the rest]"
+STUB_CHARS = 200
+
+
+def estimate_tokens(messages: list[dict], tools: list[dict] | None) -> int:
+    """Rough and on the high side: prose is about 4 characters per token, JSON and game data about 3."""
+    total = len(json.dumps(tools)) / 3 if tools else 0
+    for m in messages:
+        total += len(m.get("content") or "") / (4 if m["role"] == "system" else 3) + 8
+        if m.get("tool_calls"):
+            total += len(json.dumps(m["tool_calls"])) / 3
+    return int(total) + 1
+
+
+def _shorten(message: dict, limit: int) -> None:
+    text = message["content"]
+    if len(text) > limit + len(SHORTENED):
+        message["content"] = text.removesuffix(SHORTENED)[:limit] + SHORTENED
+
+
+def fit_context(messages: list[dict], tools: list[dict] | None, budget: int) -> bool:
+    """Trim `messages` in place until they fit `budget` tokens. The system prompt and briefing are never cut.
+
+    Order: shorten old tool results, then the latest round's results, then drop the oldest rounds whole.
+    Returns False if the conversation still does not fit.
+    """
+    def fits() -> bool:
+        return estimate_tokens(messages, tools) <= budget
+
+    if fits():
+        return True
+    rounds = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+    latest = rounds[-1] if rounds else len(messages)
+    for m in messages[:latest]:
+        if m["role"] == "tool":
+            _shorten(m, STUB_CHARS)
+            if fits():
+                return True
+    newest = [m for m in messages[latest:] if m["role"] == "tool"]
+    if newest:
+        kept = [m["content"] for m in newest]
+        for m in newest:
+            m["content"] = ""
+        room = 3 * (budget - estimate_tokens(messages, tools)) // len(newest) - len(SHORTENED)
+        for m, text in zip(newest, kept):
+            m["content"] = text
+            _shorten(m, max(room, STUB_CHARS))
+        if fits():
+            return True
+    # A tool call and its results must go together, or the server rejects the conversation.
+    while not fits():
+        rounds = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+        if len(rounds) < 2:
+            return False
+        del messages[rounds[0]:rounds[1]]
+    return True
 
 # --------------------------------------------------------------------------- policy
 
@@ -417,7 +498,15 @@ def check_call(key: str, members: list[str], allowed: set[str], tool: str, args:
         offered = {r.strip().upper() for r in str(args.get("offer_resources") or "").split(",") if r.strip()}
         if offered & set(state.get("protected_resources", [])):
             reasons.append("it gives away a strategic resource SUPPLY needs")
+        # civ6-mcp's propose_trade has no city argument today; this covers one being added to the fork.
+        if any(v and re.match(r"offer_.*(city|cities)", k) for k, v in args.items()):
+            reasons.append("it gives away a city")
         return ("gate", "; ".join(reasons)) if reasons else ("allow", "")
+    if tool == "respond_to_trade" and is_true(args.get("accept")) and "COMMAND" not in members:
+        if str(args.get("other_player_id")) in map(str, state.get("turn_flags", {}).get("cities_wanted_by", [])):
+            return "gate", ("this deal gives away a city. Do not accept it again; if COMMAND has not "
+                            "approved it by the end of the turn, reject it.")
+        return "allow", ""
     if tool == "change_government" and "COMMAND" not in members \
             and not state.get("turn_flags", {}).get("free_gov_swap"):
         return "gate", "changing government outside a free-swap turn needs COMMAND approval."
@@ -437,6 +526,29 @@ def default_state() -> dict:
         "protected_resources": [], "field_ready": {}, "last_reports": {}, "command_diary": {},
         "last_capture_turn": None, "turn_flags": {},
     }
+
+
+def merge_war_plan(old: dict, new: dict) -> dict:
+    """Fold COMMAND's war plan into the current one, ignoring fields left blank.
+
+    Small models copy the output template, so null, "", [], {}, a [0,0] tile and player 0 (us) all mean
+    "no change". False is a real answer for a readiness-gate item. A new target drops the old one's details.
+    """
+    def blank(k: str, v: Any) -> bool:
+        return v is None or v in ("", [], {}) or (k.endswith("_xy") and v == [0, 0]) \
+            or (k == "target_player_id" and str(v) == "0")
+
+    ours = ("declared_on_turn", "at_war_with")  # written by the orchestrator only
+    new = {k: v for k, v in new.items() if k not in ours and not blank(k, v)}
+    merged = dict(old)
+    if new.get("target_civ") and old.get("target_civ") not in (None, "", new["target_civ"]):
+        for k in ("target_player_id", "objective", "capital_xy", "staging_xy", "gate"):
+            merged.pop(k, None)
+    gate = new.pop("gate", None)
+    merged.update(new)
+    if isinstance(gate, dict):
+        merged["gate"] = {**(merged.get("gate") or {}), **{k: v for k, v in gate.items() if v is not None and v != ""}}
+    return merged
 
 
 def load_state(path: str) -> dict:
@@ -595,7 +707,12 @@ class Orchestrator:
             self.state["unit_classes"] = classes
 
     async def refresh_roster(self) -> list[dict]:
-        units = parse_units(await self.game.call("get_units", {}))
+        text = await self.game.call("get_units", {})
+        units = parse_units(text)
+        if not units and self.state["unit_roster"]:
+            # An error or unreadable reply looks like "no units"; syncing would erase COMMAND's assignments.
+            self.tooling(f"get_units returned no units; roster kept as it was: {text[:200]}")
+            return units
         if not self.state["unit_classes"]:
             await self.load_unit_classes()
         roster, seen = self.state["unit_roster"], set()
@@ -726,6 +843,14 @@ class Orchestrator:
         if "__invalid_json__" in args:
             return "DENIED: your tool arguments were not valid JSON."
         allowed = set(tools_for(members, self.specs))
+        if tool == "respond_to_trade" and is_true(args.get("accept")):
+            # Read the deal now: one can arrive in the middle of a turn.
+            try:
+                pending = await self.game.call("get_pending_trades", {})
+            except Exception as e:  # noqa: BLE001
+                self.tooling(f"{key} respond_to_trade: could not read the deal: {e}")
+                return "DENIED: the pending deal could not be read, so it was not accepted."
+            self.state["turn_flags"]["cities_wanted_by"] = cities_wanted_by(pending)
         verdict, reason = check_call(key, members, allowed, tool, args, self.state)
         if verdict == "deny":
             self.log("denied", agent=key, tool=tool, args=args, reason=reason)
@@ -755,6 +880,18 @@ class Orchestrator:
         if tool == "change_government" and ok:
             self.state["turn_flags"]["free_gov_swap"] = False
 
+    def fit(self, key: str, messages: list[dict], tools: list[dict] | None):
+        """Keep the conversation inside the window: a local server cuts the overflow from the start, silently."""
+        budget = self.cfg.context_tokens - self.cfg.max_tokens
+        before = estimate_tokens(messages, tools)
+        if before <= budget:
+            return
+        fitted = fit_context(messages, tools, budget)
+        after = estimate_tokens(messages, tools)
+        self.log("context_trim", agent=key, before=before, after=after, budget=budget)
+        if not fitted:
+            self.tooling(f"{key} needs about {after} tokens but only {budget} fit in context_tokens")
+
     async def run_agent(self, key: str, blocker: str | None = None) -> dict:
         members = members_of(key, self.lean)
         if key not in self._system_cache:
@@ -767,6 +904,7 @@ class Orchestrator:
                  **({"briefing": messages[1]["content"]} if self.cfg.log_briefings else {}))
         report, retried = None, False
         for step in range(max_steps):
+            self.fit(key, messages, tools)
             out = await self.llm.chat(messages, tools)
             self.log("llm_step", agent=key, step=step, content=out.get("content"),
                      tool_calls=[{"name": tc["name"], "arguments": tc["arguments"]} for tc in out["tool_calls"]])
@@ -787,8 +925,9 @@ class Orchestrator:
             messages += [{"role": "assistant", "content": out.get("content") or ""},
                          {"role": "user", "content": "That was not valid JSON. Reply with ONLY the JSON report object."}]
         if report is None:
-            out = await self.llm.chat(messages + [{"role": "user", "content":
-                                      "Step limit reached. Reply now with ONLY your JSON report."}], None)
+            messages.append({"role": "user", "content": "Step limit reached. Reply now with ONLY your JSON report."})
+            self.fit(key, messages, None)
+            out = await self.llm.chat(messages, None)
             report = extract_json(out.get("content"))
         if report is None:
             self.tooling(f"{key} produced no valid JSON report")
@@ -874,21 +1013,28 @@ class Orchestrator:
 
     async def handle_command(self, r: dict):
         s, tf = self.state, self.state["turn_flags"]
+        # The plan first: a posture change is judged against the target named in the same report.
+        if isinstance(r.get("war_plan"), dict):
+            s["war_plan"] = merge_war_plan(s["war_plan"], r["war_plan"])
         posture = str(r.get("posture", "")).upper()
-        if posture in POSTURES and posture != s["posture"]:
+        if posture in WAR_POSTURES and posture != s["posture"] and not s["war_plan"].get("target_civ"):
+            self.tooling(f"COMMAND asked for {posture} without a target; posture stays {s['posture']}")
+        elif posture in POSTURES and posture != s["posture"]:
             s["decision_log"].append({"turn": s["turn"], "agent": "COMMAND", "action": f"posture {s['posture']} -> {posture}"})
             s["posture"], s["posture_since_turn"], tf["posture_changed"] = posture, s["turn"], True
-        if isinstance(r.get("war_plan"), dict):
-            keep = {k: s["war_plan"][k] for k in ("declared_on_turn", "at_war_with") if k in s["war_plan"]}
-            s["war_plan"] = {**r["war_plan"], **keep}
         for d in r.get("decisions") or []:
             if isinstance(d, dict):
                 await self.apply_decision(d)
         if isinstance(r.get("directives"), dict):
             for agent, lines in r["directives"].items():
                 a = normalize_agent(agent)
-                if a and isinstance(lines, list):
-                    s["standing_directives"][a] = [str(x)[:200] for x in lines[:3]]
+                if not a or not isinstance(lines, list):
+                    continue
+                lines = [str(x)[:200] for x in lines if x and str(x).strip()][:3]
+                if [x.strip().upper() for x in lines] == ["NONE"]:
+                    s["standing_directives"][a] = []
+                elif lines:  # an empty list means "no change"
+                    s["standing_directives"][a] = lines
         for c in r.get("roster_changes") or []:
             uid = str(c.get("unit_id")) if isinstance(c, dict) else None
             role = str(c.get("to", "")) if isinstance(c, dict) else ""
@@ -1067,6 +1213,9 @@ async def main_async(cfg: Config, turns: int):
         missing = [t for a in specs.values() for t in a.tools if t not in game.tool_schemas]
         if missing:
             print(f"warning: server lacks tools named in prompts: {sorted(set(missing))}", file=sys.stderr)
+        if cfg.lean_mode and cfg.allow_war:
+            print("warning: lean mode lets COMMAND+DIPLO declare war, raze and trade with no second check; "
+                  "set allow_war = false or use --full (see README)", file=sys.stderr)
         orch = Orchestrator(cfg, game, OpenAICompatLLM(cfg), specs, manual, state)
         try:
             for _ in range(turns):

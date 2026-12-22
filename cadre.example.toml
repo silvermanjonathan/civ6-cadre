@@ -17,8 +17,9 @@ dir = "."                                # folder holding agents/ and field_manu
 state_path = "war_state.json"            # created on first run
 log_dir = "logs"                         # one JSONL file per turn
 lean_mode = true                         # merged roles; --full runs all eleven agents
-allow_war = true                         # false = denounce/declare blocked in code (Stage 1 testing)
+allow_war = false                        # false = denounce/declare blocked in code; keep it off in lean mode until Stage 3
 max_steps_per_agent = 12                 # tool-call rounds per agent per turn
 max_steps_blocker = 6                    # rounds when resolving an end-turn blocker
+context_tokens = 16384                   # must match your model server's context window
 tool_result_chars = 5000                 # truncate tool output fed back to the model
 tool_description_chars = 500             # truncate tool descriptions in the schema

@@ -13,7 +13,7 @@ A team of eleven agents that plays Civilization VI (Gathering Storm) through **c
 | `war_state.example.json` | The shared state the orchestrator keeps between turns. It extends the state object from the earlier design chat (victory commitment, standing directives, decision log, watchlist). |
 | `orchestrator.py` | The turn loop in plain Python. Runs the agents, enforces the rules below in code, ends the turn. |
 | `chronicle.py` | Turns the journal in `logs/` into a readable game history and a CSV of per-turn numbers. |
-| `test_orchestrator.py` | 26 offline tests with a fake game and a scripted model. |
+| `test_orchestrator.py` | 27 offline tests with a fake game and a scripted model. |
 | `cadre.example.toml`, `requirements.txt` | Config template and the two dependencies (`mcp`, `openai`). |
 
 ## Quick start

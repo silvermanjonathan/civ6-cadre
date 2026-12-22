@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import chronicle
 import orchestrator as o
@@ -459,6 +460,12 @@ def test_accepting_a_deal_that_gives_away_a_city_is_gated(tmp_path):
     assert respond("2", "true").startswith("BLOCKED")
     assert respond(3, True).startswith("OK")
     assert respond(2, False).startswith("OK")
+    readable = game.call
+
+    async def unreadable(name, args):
+        return "Error: timeout" if name == "get_pending_trades" else await readable(name, args)
+    game.call = unreadable
+    assert respond(3, True).startswith("DENIED")
     sent = [a for n, a in game.calls if n == "respond_to_trade"]
     assert sent == [{"other_player_id": 3, "accept": True}, {"other_player_id": 2, "accept": False}]
 
@@ -488,3 +495,16 @@ def test_chronicle_keeps_a_replayed_turn_in_order(tmp_path):
     text = "\n".join(chronicle.render_turn(5, evs, detail=True))
     assert "Played 2 times" in text and "**Run 2**" in text
     assert "Played" not in "\n".join(chronicle.render_turn(5, run(1, 1, True), detail=True))
+
+# --------------------------------------------------------------------------- mcp SDK 1.x and 2.x
+
+
+def test_server_errors_are_seen_with_either_sdk():
+    text = SimpleNamespace(text="timeout")
+    for field in ("isError", "is_error"):
+        for flag, expected in ((True, "ERROR: timeout"), (False, "timeout")):
+            async def call_tool(name, arguments, field=field, flag=flag):
+                return SimpleNamespace(content=[text], **{field: flag})
+            game = o.CivMCP("x")
+            game.session = SimpleNamespace(call_tool=call_tool)
+            assert asyncio.run(game.call("get_units", {})) == expected

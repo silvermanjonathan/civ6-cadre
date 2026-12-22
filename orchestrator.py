@@ -580,6 +580,11 @@ class LLM(Protocol):
     async def chat(self, messages: list[dict], tools: list[dict] | None) -> dict: ...
 
 
+def sdk_field(obj: Any, v2: str, v1: str) -> Any:
+    """The mcp SDK renamed its fields from camelCase to snake_case in 2.x; read either."""
+    return getattr(obj, v2) if hasattr(obj, v2) else getattr(obj, v1)
+
+
 class CivMCP:
     """civ6-mcp over stdio (`uv run --directory <dir> civ-mcp`)."""
 
@@ -597,7 +602,7 @@ class CivMCP:
         self.session = await self._stack.enter_async_context(ClientSession(read, write))
         await self.session.initialize()
         for t in (await self.session.list_tools()).tools:
-            self.tool_schemas[t.name] = {"description": t.description or "", "parameters": t.inputSchema}
+            self.tool_schemas[t.name] = {"description": t.description or "", "parameters": sdk_field(t, "input_schema", "inputSchema")}
         return self
 
     async def __aexit__(self, *exc):
@@ -606,7 +611,7 @@ class CivMCP:
     async def call(self, name: str, args: dict) -> str:
         result = await self.session.call_tool(name, arguments=args)
         text = "\n".join(getattr(c, "text", "") for c in result.content)
-        return ("ERROR: " + text) if getattr(result, "isError", False) else text
+        return ("ERROR: " + text) if sdk_field(result, "is_error", "isError") else text
 
 
 class OpenAICompatLLM:
@@ -848,7 +853,9 @@ class Orchestrator:
             try:
                 pending = await self.game.call("get_pending_trades", {})
             except Exception as e:  # noqa: BLE001
-                self.tooling(f"{key} respond_to_trade: could not read the deal: {e}")
+                pending = f"ERROR: {e}"
+            if "pending trade deal" not in pending:  # in both "No pending trade deals." and "2 pending trade deal(s):"
+                self.tooling(f"{key} respond_to_trade: could not read the deal: {pending[:200]}")
                 return "DENIED: the pending deal could not be read, so it was not accepted."
             self.state["turn_flags"]["cities_wanted_by"] = cities_wanted_by(pending)
         verdict, reason = check_call(key, members, allowed, tool, args, self.state)
